@@ -1,4 +1,4 @@
-const CACHE_NAME = 'prayer-app-cache-v7'; // Increment cache version for new prayer mode and data
+const CACHE_NAME = 'prayer-app-cache-v8'; // Increment cache version for stale-while-revalidate strategy
 const urlsToCache = [
     '/',
     '/index.html',
@@ -25,15 +25,33 @@ self.addEventListener('install', event => {
 });
 
 self.addEventListener('fetch', event => {
+    // Skip non-GET requests
+    if (event.request.method !== 'GET') {
+        return;
+    }
+
     event.respondWith(
-        caches.match(event.request)
-            .then(response => {
-                // Cache hit - return response
-                if (response) {
-                    return response;
-                }
-                return fetch(event.request);
-            })
+        caches.match(event.request).then(cachedResponse => {
+            // Start network fetch in parallel
+            const networkFetch = fetch(event.request)
+                .then(networkResponse => {
+                    // Only cache successful responses
+                    if (networkResponse && networkResponse.status === 200 && networkResponse.type === 'basic') {
+                        const responseToCache = networkResponse.clone();
+                        caches.open(CACHE_NAME).then(cache => {
+                            cache.put(event.request, responseToCache);
+                        });
+                    }
+                    return networkResponse;
+                })
+                .catch(() => {
+                    // Network failed, return cached response if available
+                    return cachedResponse;
+                });
+
+            // Return cached response immediately, or wait for network
+            return cachedResponse || networkFetch;
+        })
     );
 });
 

@@ -1233,6 +1233,10 @@ auth.onAuthStateChanged(user => {
     let isSpeaking = false;
     let currentUtteranceIndex = 0;
     let timeoutId = null; // To store the timeout for pauses
+    let isPausedByUser = false; // Track if user explicitly paused
+    let pauseIntervalStartTime = null; // Track when pause interval started
+    let pauseIntervalDuration = 0; // Track the full duration of current pause interval
+    let remainingPauseTime = 0; // Track remaining pause time when user pauses during interval
 
     // UI Element for displaying the text being read
     const currentReadingTextDiv = document.getElementById('currentReadingText');
@@ -1290,7 +1294,7 @@ auth.onAuthStateChanged(user => {
 
                 googleTtsAudioPlayer.onended = () => {
                     updateTtsStatus("Finished segment.", false);
-                    isSpeaking = false;
+                    // Don't set isSpeaking = false here - session continues during pauses
                     if (onEndCallback) onEndCallback();
                 };
             } else {
@@ -1323,7 +1327,13 @@ auth.onAuthStateChanged(user => {
                 if (currentReadingTextDiv) currentReadingTextDiv.textContent = ""; // Clear current text during pause
                 clearTimeout(timeoutId); // Clear any existing timeout
 
+                // Track pause interval timing for pause/resume functionality
+                pauseIntervalStartTime = Date.now();
+                pauseIntervalDuration = item.duration;
+                remainingPauseTime = item.duration;
+
                 timeoutId = setTimeout(() => {
+                    pauseIntervalStartTime = null; // Clear pause interval tracking
                     if (playBellSound) {
                         // Play bell sound after pause, before next speech
                         updateTtsStatus("Playing transition sound...", false);
@@ -1540,61 +1550,103 @@ auth.onAuthStateChanged(user => {
         // Audio Control Listeners
         if (playAudioBtn) {
             playAudioBtn.addEventListener('click', async () => {
-                buildPrayerAudioQueue(); // Ensure queue is fresh
-
-                // Check the current state of variables
+                console.log("Play button clicked!");
                 console.log("isSpeaking:", isSpeaking);
-                console.log("utteranceQueue.length:", utteranceQueue.length);
-                console.log("googleTtsAudioPlayer.paused:", googleTtsAudioPlayer.paused);
+                console.log("isPausedByUser:", isPausedByUser);
 
-                console.log("Play button clicked!"); // Moved log here for clarity
-                if (!isSpeaking && utteranceQueue.length > 0) {
-                    console.log("Condition 1 met: Starting new playback.");
-                    isSpeaking = true;
-                    if (playAudioBtn) playAudioBtn.style.display = 'none';
-                    if (pauseAudioBtn) pauseAudioBtn.style.display = 'inline-block';
-                    if (stopAudioBtn) stopAudioBtn.style.display = 'inline-block';
-                    currentUtteranceIndex = 0; // Reset for a new playback session
-                    await requestWakeLock(); // Request wake lock before starting
-                    if (isSpeaking) { // Check again in case wake lock failed or user unchecks immediately
-                        processQueue(); // Use processQueue to handle the sequence
-                    }
-                } else if (isSpeaking && googleTtsAudioPlayer.paused) {
-                    console.log("Condition 2 met: Resuming playback.");
-                    googleTtsAudioPlayer.play().catch(e => console.error("Error resuming audio:", e));
-                    if (pauseAudioBtn) pauseAudioBtn.textContent = 'Pause';
-                } else {
-                    console.log("No playback condition met. Current state:");
-                    console.log("isSpeaking:", isSpeaking);
+                if (!isSpeaking) {
+                    // Start new playback session
+                    buildPrayerAudioQueue(); // Only build queue when starting fresh
                     console.log("utteranceQueue.length:", utteranceQueue.length);
-                    if (utteranceQueue.length === 0) {
+
+                    if (utteranceQueue.length > 0) {
+                        console.log("Starting new playback.");
+                        isSpeaking = true;
+                        isPausedByUser = false;
+                        if (playAudioBtn) playAudioBtn.style.display = 'none';
+                        if (pauseAudioBtn) pauseAudioBtn.style.display = 'inline-block';
+                        if (stopAudioBtn) stopAudioBtn.style.display = 'inline-block';
+                        currentUtteranceIndex = 0;
+                        await requestWakeLock();
+                        if (isSpeaking) {
+                            processQueue();
+                        }
+                    } else {
                         console.log("Utterance queue is empty. No text to play.");
                         updateTtsStatus("Nothing to read.", false);
                         if (currentReadingTextDiv) currentReadingTextDiv.textContent = "";
                     }
                 }
+                // Note: Resume is now handled by the pause button (which shows "Resume" when paused)
             });
             // displayFullPrayer() will enable the button when content is ready.
         }
         if (pauseAudioBtn) {
             pauseAudioBtn.addEventListener('click', () => {
-                if (googleTtsAudioPlayer && !googleTtsAudioPlayer.paused && isSpeaking) {
-                    // Pausing
-                    googleTtsAudioPlayer.pause();
-                    updateTtsStatus("Paused.", false);
-                    clearTimeout(timeoutId); // Pause any active timeout
+                if (!isSpeaking) return; // Not in a playback session
+
+                if (!isPausedByUser) {
+                    // User wants to pause
+                    isPausedByUser = true;
                     pauseAudioBtn.textContent = 'Resume';
-                    releaseWakeLock(); // Release wake lock when paused
-                } else if (googleTtsAudioPlayer && googleTtsAudioPlayer.paused && isSpeaking) {
-                    // Resuming
+                    updateTtsStatus("Paused.", false);
+                    releaseWakeLock();
+
+                    // Pause audio if currently playing
+                    if (googleTtsAudioPlayer && !googleTtsAudioPlayer.paused) {
+                        googleTtsAudioPlayer.pause();
+                    }
+
+                    // If in a pause interval, calculate remaining time
+                    if (pauseIntervalStartTime !== null) {
+                        const elapsed = Date.now() - pauseIntervalStartTime;
+                        remainingPauseTime = Math.max(0, pauseIntervalDuration - elapsed);
+                        clearTimeout(timeoutId);
+                        console.log("Paused during interval, remaining time:", remainingPauseTime);
+                    } else {
+                        clearTimeout(timeoutId);
+                    }
+                } else {
+                    // User wants to resume
+                    isPausedByUser = false;
+                    pauseAudioBtn.textContent = 'Pause';
                     updateTtsStatus("Resuming...", false);
-                    requestWakeLock().then(() => { // Request wake lock before resuming
-                        if (googleTtsAudioPlayer.paused) { // Check if still paused (e.g. wake lock failed)
-                           googleTtsAudioPlayer.play().catch(e => console.error("Error resuming audio:", e));
+
+                    requestWakeLock().then(() => {
+                        // If we were in a pause interval, resume the timeout
+                        if (pauseIntervalStartTime !== null && remainingPauseTime > 0) {
+                            console.log("Resuming pause interval with remaining time:", remainingPauseTime);
+                            pauseIntervalStartTime = Date.now();
+                            pauseIntervalDuration = remainingPauseTime;
+
+                            timeoutId = setTimeout(() => {
+                                pauseIntervalStartTime = null;
+                                // Continue with bell sound or next item (same logic as original)
+                                if (playBellSound) {
+                                    updateTtsStatus("Playing transition sound...", false);
+                                    bellSoundPlayer.currentTime = 0;
+                                    bellSoundPlayer.onended = () => {
+                                        currentUtteranceIndex++;
+                                        processQueue();
+                                    };
+                                    bellSoundPlayer.onerror = () => {
+                                        currentUtteranceIndex++;
+                                        processQueue();
+                                    };
+                                    bellSoundPlayer.play().catch(() => {
+                                        currentUtteranceIndex++;
+                                        processQueue();
+                                    });
+                                } else {
+                                    currentUtteranceIndex++;
+                                    processQueue();
+                                }
+                            }, remainingPauseTime);
+                        } else if (googleTtsAudioPlayer && googleTtsAudioPlayer.src && googleTtsAudioPlayer.paused) {
+                            // Resume audio playback
+                            googleTtsAudioPlayer.play().catch(e => console.error("Error resuming audio:", e));
                         }
-                        // If resuming a timed pause, processQueue will handle the next step after timeout
                     });
-                    if (pauseAudioBtn) pauseAudioBtn.textContent = 'Pause';
                 }
             });
         }
@@ -1717,6 +1769,10 @@ auth.onAuthStateChanged(user => {
         utteranceQueue = []; // Clear the queue
         currentUtteranceIndex = 0;
         isSpeaking = false;
+        isPausedByUser = false;
+        pauseIntervalStartTime = null;
+        pauseIntervalDuration = 0;
+        remainingPauseTime = 0;
         if (playAudioBtn) playAudioBtn.style.display = 'inline-block';
         if (pauseAudioBtn) { pauseAudioBtn.style.display = 'none'; pauseAudioBtn.textContent = 'Pause'; }
         if (stopAudioBtn) stopAudioBtn.style.display = 'none';
